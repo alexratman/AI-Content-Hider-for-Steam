@@ -18,14 +18,26 @@ This browser extension surfaces those disclosures directly while you browse. It 
 
 ## Installation
 
-Install the extension directly from the official web stores:
+Install the extension directly from the official browser stores:
 
 - [Chrome Web Store](https://chromewebstore.google.com/detail/ai-generated-content-filt/fgkeoeoibigdcdkfdckkpodhfhppgdlo?authuser=0&hl=en)
 - [Firefox Add-ons](https://addons.mozilla.org/en-US/firefox/addon/ai-content-filter-for-steam/)
 
 ### Steam Desktop Client (Millennium)
 
-If you use the [Millennium](https://millennium.app) patcher for the Steam desktop client, a native plugin version is included in the `millennium-steam-ai-filter` directory.
+If you use [Millennium](https://steambrew.app/) to mod the Steam desktop client, a native Steam client plugin is maintained in its own repository at [millennium-steam-ai-filter](https://github.com/alexratman/millennium-steam-ai-filter).
+
+## Building from Source
+
+To load an unpacked development build or package distribution archives for Chrome and Firefox:
+
+```bash
+git clone https://github.com/alexratman/AI-Content-Hider-for-Steam.git
+cd AI-Content-Hider-for-Steam
+node package_extensions.js
+```
+
+This outputs staged Chrome/Firefox directories under `build/` and packaged `.zip`/`.xpi` archives under `build/dist/`.
 
 ## How it works
 
@@ -60,4 +72,4 @@ Applies visual tints and badges across React sale widgets and modern wishlist en
 
 ## Support & Feedback
 
-If you find a disclosure that was parsed incorrectly or encounter a layout bug on Steam, please report an issue on GitHub or email extensions@iren.blue.
+If you find a disclosure that was parsed incorrectly or encounter a layout bug on Steam, please open an issue on GitHub or email extensions@iren.blue.
