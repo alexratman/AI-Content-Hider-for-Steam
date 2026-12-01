@@ -1,11 +1,12 @@
 import {
   ButtonItem,
+  DialogCheckbox,
   Dropdown,
   Field,
   PanelSection,
   PanelSectionRow,
-  ToggleField,
   definePlugin,
+  pluginConfig,
   subscribePluginConfig,
 } from 'millennium';
 import { useEffect, useState } from 'react';
@@ -84,6 +85,29 @@ const DEFAULT_SETTINGS: FilterSettingsSnapshot = {
   cacheRevision: 1,
 };
 
+const FLAG_KEY_SET = new Set<FlagKey>(EXCEPTION_FIELDS.map((f) => f.key));
+
+const toBool = (v: unknown): boolean => v === true || v === 1 || v === 'true';
+
+const applySettingsRecord = (
+  raw: Record<string, unknown>,
+  prev: FilterSettingsSnapshot
+): FilterSettingsSnapshot => {
+  const next: FilterSettingsSnapshot = { ...prev };
+  if (raw.filterMode === 'text' || raw.filterMode === 'highlight' || raw.filterMode === 'hide') {
+    next.filterMode = raw.filterMode;
+  }
+  EXCEPTION_FIELDS.forEach(({ key }) => {
+    if (key in raw) {
+      next[key] = toBool(raw[key]);
+    }
+  });
+  if (typeof raw.cacheRevision === 'number') {
+    next.cacheRevision = raw.cacheRevision;
+  }
+  return next;
+};
+
 const PluginIcon = () => {
   const [svgMarkup, setSvgMarkup] = useState<string>('');
 
@@ -129,14 +153,29 @@ const SettingsContent = () => {
   const [cacheNotice, setCacheNotice] = useState<string>('Clear Disclosure Cache');
 
   const refreshFromBackend = () => {
-    backend
-      .getSettings()
-      .then((res: unknown) => {
-        if (res && typeof res === 'object') {
-          setSettings(res as FilterSettingsSnapshot);
+    pluginConfig
+      .getAll()
+      .then((res: Record<string, unknown>) => {
+        if (res && typeof res === 'object' && Object.keys(res).length > 0) {
+          setSettings((prev) => applySettingsRecord(res, prev));
+          return;
         }
+        return backend.getSettings().then((fallback: unknown) => {
+          if (fallback && typeof fallback === 'object') {
+            setSettings((prev) => applySettingsRecord(fallback as Record<string, unknown>, prev));
+          }
+        });
       })
-      .catch(() => {});
+      .catch(() =>
+        backend
+          .getSettings()
+          .then((fallback: unknown) => {
+            if (fallback && typeof fallback === 'object') {
+              setSettings((prev) => applySettingsRecord(fallback as Record<string, unknown>, prev));
+            }
+          })
+          .catch((err: unknown) => console.warn('[AI Disclosure] Backend RPC error:', err))
+      );
     backend
       .getStats()
       .then((res: unknown) => {
@@ -144,34 +183,56 @@ const SettingsContent = () => {
           setStats(res as StatsSnapshot);
         }
       })
-      .catch(() => {});
+      .catch((err: unknown) => console.warn('[AI Disclosure] Backend RPC error:', err));
   };
 
   useEffect(() => {
     refreshFromBackend();
-    const unsubscribe = subscribePluginConfig(() => {
-      refreshFromBackend();
+    const unsubscribe = subscribePluginConfig((changedKey: string, changedValue: unknown) => {
+      if (!changedKey) {
+        refreshFromBackend();
+        return;
+      }
+      if (changedKey === 'filterMode') {
+        if (changedValue === 'text' || changedValue === 'highlight' || changedValue === 'hide') {
+          setSettings((prev) => ({ ...prev, filterMode: changedValue }));
+        }
+      } else if (FLAG_KEY_SET.has(changedKey as FlagKey)) {
+        setSettings((prev) => ({ ...prev, [changedKey]: toBool(changedValue) }));
+      } else if (changedKey === 'cacheRevision' && typeof changedValue === 'number') {
+        setSettings((prev) => ({ ...prev, cacheRevision: changedValue }));
+      } else if (changedKey === 'totalChecked' || changedKey === 'totalFlagged') {
+        setStats((prev) => ({
+          ...prev,
+          [changedKey]: typeof changedValue === 'number' ? changedValue : Number(changedValue) || 0,
+        }));
+      }
     });
     return () => unsubscribe();
   }, []);
 
   const handleModeChange = (option: { data: string }) => {
     const nextMode = option.data as FilterSettingsSnapshot['filterMode'];
-    backend
-      .setFilterMode(nextMode)
-      .then((res: unknown) => {
-        if (res && typeof res === 'object') setSettings(res as FilterSettingsSnapshot);
+    setSettings((prev) => ({ ...prev, filterMode: nextMode }));
+    pluginConfig
+      .set('filterMode', nextMode)
+      .catch((err: unknown) => {
+        console.warn('[AI Disclosure] pluginConfig.set failed, falling back to RPC:', err);
+        return backend.setFilterMode(nextMode);
       })
-      .catch(() => {});
+      .catch((err: unknown) => console.warn('[AI Disclosure] Backend RPC error:', err));
   };
 
-  const handleFlagChange = (key: FlagKey, value: boolean) => {
-    backend
-      .setFilterFlag(key, value)
-      .then((res: unknown) => {
-        if (res && typeof res === 'object') setSettings(res as FilterSettingsSnapshot);
+  const handleFlagChange = (key: FlagKey, checked: unknown) => {
+    const nextVal = typeof checked === 'boolean' ? checked : !settings[key];
+    setSettings((prev) => ({ ...prev, [key]: nextVal }));
+    pluginConfig
+      .set(key, nextVal)
+      .catch((err: unknown) => {
+        console.warn('[AI Disclosure] pluginConfig.set failed, falling back to RPC:', err);
+        return backend.setFilterFlag(key, nextVal);
       })
-      .catch(() => {});
+      .catch((err: unknown) => console.warn('[AI Disclosure] Backend RPC error:', err));
   };
 
   const handleClearCache = () => {
@@ -182,7 +243,7 @@ const SettingsContent = () => {
         setCacheNotice('Cache Purged!');
         setTimeout(() => setCacheNotice('Clear Disclosure Cache'), 1500);
       })
-      .catch(() => {});
+      .catch((err: unknown) => console.warn('[AI Disclosure] Backend RPC error:', err));
   };
 
   const handleResetStats = () => {
@@ -191,7 +252,7 @@ const SettingsContent = () => {
       .then((res: unknown) => {
         if (res && typeof res === 'object') setStats(res as StatsSnapshot);
       })
-      .catch(() => {});
+      .catch((err: unknown) => console.warn('[AI Disclosure] Backend RPC error:', err));
   };
 
   return (
@@ -214,9 +275,10 @@ const SettingsContent = () => {
       <PanelSection title="Category Exceptions">
         {EXCEPTION_FIELDS.map((field) => (
           <PanelSectionRow key={field.key}>
-            <ToggleField
+            <DialogCheckbox
               label={field.label}
               description={field.description}
+              controlled={true}
               checked={settings[field.key]}
               onChange={(checked: boolean) => handleFlagChange(field.key, checked)}
             />
@@ -251,6 +313,7 @@ const SettingsContent = () => {
 };
 
 export default definePlugin(() => {
+  console.log('[AI Disclosure] Millennium frontend plugin loaded.');
   return {
     title: 'AI Disclosure Filter',
     icon: <PluginIcon />,

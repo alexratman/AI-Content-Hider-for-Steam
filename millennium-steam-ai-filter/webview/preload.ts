@@ -1,4 +1,5 @@
 // WebKit preload engine for Steam Store pages (port of AI Content Filter v3.5.1)
+import { pluginConfig, subscribePluginConfig } from 'millennium';
 
 type FilterMode = 'text' | 'highlight' | 'hide';
 
@@ -28,6 +29,14 @@ interface DisclosureEntry {
 const CACHE_TTL = 7 * 24 * 60 * 60 * 1000; // 7 days
 const CACHE_KEY_PREFIX = 'slop_cache_v3_';
 const CACHE_REV_KEY = 'slop_cache_rev';
+
+const logInfo = (...args: unknown[]): void => {
+  console.log('%c[AI Disclosure]%c', 'color:#d32f2f; font-weight:bold;', '', ...args);
+};
+
+const logWarn = (...args: unknown[]): void => {
+  console.warn('%c[AI Disclosure]%c', 'color:#d32f2f; font-weight:bold;', '', ...args);
+};
 
 let currentMode: FilterMode = 'text';
 let filterSettings: FilterSettings = {
@@ -540,7 +549,9 @@ const flushBatchQueue = async (): Promise<void> => {
     }
 
     reportBackendStats(checkedCount, flaggedInBatch);
-  } catch (_) {}
+  } catch (err) {
+    logWarn('Batch GetItems failed, falling back to HTML stream:', err);
+  }
 
   if (unresolvedIds.size > 0) {
     await Promise.all(
@@ -1679,7 +1690,10 @@ const addfilterModePanel = (): void => {
       currentMode = mode.value;
       syncSearchSidebarPanel();
       reapplyStylesAcrossPage();
-      backend.setFilterMode(mode.value).catch(() => {});
+      pluginConfig
+        .set('filterMode', mode.value)
+        .catch(() => backend.setFilterMode(mode.value))
+        .catch((err: unknown) => logWarn('Failed to persist filterMode:', err));
     });
   });
 
@@ -1726,7 +1740,10 @@ const addfilterModePanel = (): void => {
       filterSettings[exc.key] = newVal;
       syncSearchSidebarPanel();
       reapplyStylesAcrossPage();
-      backend.setFilterFlag(exc.key, newVal).catch(() => {});
+      pluginConfig
+        .set(exc.key, newVal)
+        .catch(() => backend.setFilterFlag(exc.key, newVal))
+        .catch((err: unknown) => logWarn(`Failed to persist ${exc.key}:`, err));
     });
   });
 
@@ -1776,31 +1793,48 @@ const observeAdditionalOptions = (): void => {
 };
 
 // --- Sync Settings with Millennium Lua Backend ---
-const syncSettingsFromBackend = async (): Promise<void> => {
-  try {
-    const res = (await backend.getSettings()) as unknown as BackendSettingsResponse | null;
-    if (!res || typeof res !== 'object') return;
+const SETTING_FLAG_KEYS: Array<keyof FilterSettings> = [
+  'ignoreLocalization',
+  'ignoreCode',
+  'ignoreConceptArt',
+  'ignoreMarketing',
+  'ignoreEarlyAccess',
+  'ignorePreRelease',
+];
 
+const toBool = (v: unknown): boolean => v === true || v === 1 || v === 'true';
+
+const syncSettingsFromBackend = async (): Promise<boolean> => {
+  try {
+    let raw: Record<string, unknown> | null = null;
+    try {
+      const cfg = await pluginConfig.getAll();
+      if (cfg && typeof cfg === 'object' && Object.keys(cfg).length > 0) {
+        raw = cfg;
+      }
+    } catch (_) {}
+
+    if (!raw) {
+      raw = (await backend.getSettings()) as unknown as Record<string, unknown> | null;
+    }
+    if (!raw || typeof raw !== 'object') return false;
+
+    const res = raw as BackendSettingsResponse;
     if (typeof res.cacheRevision === 'number') {
       purgeLocalCacheIfRevisionChanged(res.cacheRevision);
     }
 
     let changed = false;
-    if (res.filterMode && res.filterMode !== currentMode) {
+    if (
+      (res.filterMode === 'text' || res.filterMode === 'highlight' || res.filterMode === 'hide') &&
+      res.filterMode !== currentMode
+    ) {
       currentMode = res.filterMode;
       changed = true;
     }
-    (
-      [
-        'ignoreLocalization',
-        'ignoreCode',
-        'ignoreConceptArt',
-        'ignoreMarketing',
-        'ignoreEarlyAccess',
-        'ignorePreRelease',
-      ] as Array<keyof FilterSettings>
-    ).forEach((key) => {
-      const nextVal = Boolean(res[key]);
+    SETTING_FLAG_KEYS.forEach((key) => {
+      if (!(key in raw)) return;
+      const nextVal = toBool(raw[key]);
       if (nextVal !== filterSettings[key]) {
         filterSettings[key] = nextVal;
         changed = true;
@@ -1808,17 +1842,92 @@ const syncSettingsFromBackend = async (): Promise<void> => {
     });
 
     if (changed) {
+      logInfo('Settings synced:', { currentMode, ...filterSettings });
       syncSearchSidebarPanel();
       reapplyStylesAcrossPage();
     }
-  } catch (_) {}
+    return true;
+  } catch (err) {
+    logWarn('Failed to sync settings from backend:', err);
+    return false;
+  }
 };
 
 const waitForBody = (): Promise<void> => {
   if (document.body) return Promise.resolve();
   return new Promise((resolve) => {
-    document.addEventListener('DOMContentLoaded', () => resolve(), { once: true });
+    let resolved = false;
+    let observer: MutationObserver | null = null;
+    let rafId: number | null = null;
+
+    const finish = (): void => {
+      if (resolved) return;
+      resolved = true;
+      document.removeEventListener('DOMContentLoaded', onReady);
+      if (observer) {
+        observer.disconnect();
+        observer = null;
+      }
+      if (rafId !== null) {
+        cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      resolve();
+    };
+
+    const onReady = (): void => {
+      if (document.body) finish();
+    };
+
+    document.addEventListener('DOMContentLoaded', onReady, { once: true });
+
+    const root = document.documentElement;
+    if (root) {
+      observer = new MutationObserver(() => {
+        if (document.body) finish();
+      });
+      observer.observe(root, { childList: true });
+    }
+
+    if (!root || document.readyState === 'interactive' || document.readyState === 'complete') {
+      const poll = (): void => {
+        if (resolved) return;
+        if (document.body) {
+          finish();
+          return;
+        }
+        rafId = requestAnimationFrame(poll);
+      };
+      rafId = requestAnimationFrame(poll);
+    }
   });
+};
+
+const handleRouteChange = (): void => {
+  if (getCurrentPageAppId()) {
+    handleStorePage();
+  }
+  if (/\/search(?:\/|\?|$)/i.test(window.location.pathname || window.location.href)) {
+    observeAdditionalOptions();
+  }
+};
+
+const patchHistoryNavigation = (): void => {
+  const win = window as unknown as Record<string, unknown>;
+  if (win.__slopAiHistoryPatched) return;
+  win.__slopAiHistoryPatched = true;
+
+  const origPush = history.pushState.bind(history);
+  history.pushState = (...args: Parameters<History['pushState']>): void => {
+    origPush(...args);
+    setTimeout(handleRouteChange, 0);
+  };
+
+  const origReplace = history.replaceState.bind(history);
+  history.replaceState = (...args: Parameters<History['replaceState']>): void => {
+    origReplace(...args);
+    setTimeout(handleRouteChange, 0);
+  };
 };
 
 const initStoreContext = (): void => {
@@ -1844,13 +1953,26 @@ const initStoreContext = (): void => {
 };
 
 export default async function main(): Promise<void> {
+  logInfo('WebKit preload invoked on', window.location.href, `(readyState=${document.readyState})`);
+
   if (window.location.hostname !== 'store.steampowered.com') {
+    logInfo('Skipping non-store host:', window.location.hostname);
     return;
   }
 
+  const win = window as unknown as Record<string, unknown>;
+  if (win.__slopAiFilterInitialized) {
+    return;
+  }
+  win.__slopAiFilterInitialized = true;
+
   await waitForBody();
 
-  // Load SVG warning asset once for in-page product banners
+  // Start store observers immediately so backend IPC latency never stalls DOM scanning
+  initStoreContext();
+  logInfo('Store observers initialized. Cached entries:', memoryCache.size);
+
+  // Load SVG warning asset asynchronously for in-page product banners
   backend
     .getWarningIconSvg()
     .then((svg: string) => {
@@ -1858,11 +1980,53 @@ export default async function main(): Promise<void> {
         warningIconDataUri = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
       }
     })
-    .catch(() => {});
+    .catch((err: unknown) => logWarn('Failed to load warning SVG icon:', err));
 
-  // Hydrate initial settings before processing cards, without blocking DOM hooks indefinitely
-  await syncSettingsFromBackend();
-  initStoreContext();
+  // Hydrate settings asynchronously without blocking store observers, with one retry if IPC isn't ready yet
+  syncSettingsFromBackend().then((ok) => {
+    if (!ok) {
+      setTimeout(() => {
+        syncSettingsFromBackend();
+      }, 2000);
+    }
+  });
+
+  try {
+    subscribePluginConfig((changedKey: string, changedValue: unknown) => {
+      if (!changedKey) {
+        syncSettingsFromBackend();
+        return;
+      }
+      let changed = false;
+      if (
+        changedKey === 'filterMode' &&
+        (changedValue === 'text' || changedValue === 'highlight' || changedValue === 'hide')
+      ) {
+        if (currentMode !== changedValue) {
+          currentMode = changedValue;
+          changed = true;
+        }
+      } else if (SETTING_FLAG_KEYS.includes(changedKey as keyof FilterSettings)) {
+        const key = changedKey as keyof FilterSettings;
+        const nextVal = toBool(changedValue);
+        if (filterSettings[key] !== nextVal) {
+          filterSettings[key] = nextVal;
+          changed = true;
+        }
+      } else if (changedKey === 'cacheRevision' && typeof changedValue === 'number') {
+        purgeLocalCacheIfRevisionChanged(changedValue);
+        changed = true;
+      }
+
+      if (changed) {
+        logInfo('Live setting updated:', changedKey, changedValue);
+        syncSearchSidebarPanel();
+        reapplyStylesAcrossPage();
+      }
+    });
+  } catch (err) {
+    logWarn('subscribePluginConfig unavailable in webkit:', err);
+  }
 
   // Re-sync settings & search hooks when returning from Steam Settings or SPA navigation
   document.addEventListener('visibilitychange', () => {
@@ -1873,12 +2037,6 @@ export default async function main(): Promise<void> {
   window.addEventListener('focus', () => {
     syncSettingsFromBackend();
   });
-  window.addEventListener('popstate', () => {
-    if (getCurrentPageAppId()) {
-      handleStorePage();
-    }
-    if (/\/search(?:\/|\?|$)/i.test(window.location.pathname || window.location.href)) {
-      observeAdditionalOptions();
-    }
-  });
+  window.addEventListener('popstate', handleRouteChange);
+  patchHistoryNavigation();
 }
